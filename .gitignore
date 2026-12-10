@@ -1,0 +1,15 @@
+# SwiftPM and packaging output
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+
+# Signing material must never be committed
+*.p12
+*.cer
+*.pem
+*.mobileprovision
+
+# macOS
+.DS_Store
