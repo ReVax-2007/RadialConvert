@@ -228,8 +228,13 @@ func freshPreferences() -> UserDefaults { UserDefaults(suiteName: "RadialConvert
         #expect(titles(["notes.txt", "letter.rtf"]) == ["HTML", "PDF", "Archive All"])
         #expect(leafTitles(["photo.png", "photo.jpg"]).contains("HEIC"))
         #expect(titles(["photo.jpg", "doc.pdf"]) == ["Combine PDF", "Extract Text", "Archive All"]) // works on both
-        #expect(leafTitles(["photo.jpg", "clip.mp4"]) == ["GIF"] + archiveLeaves) // the image Convert group keeps only GIF
-        #expect(titles(["photo.jpg", "clip.mp4"]) == ["Convert", "Archive All"])
+        // Video to GIF needs ffmpeg; with it, the image Convert group keeps only GIF.
+        if CLIToolResolver.executable("ffmpeg") != nil {
+            #expect(leafTitles(["photo.jpg", "clip.mp4"]) == ["GIF"] + archiveLeaves)
+            #expect(titles(["photo.jpg", "clip.mp4"]) == ["Convert", "Archive All"])
+        } else {
+            #expect(titles(["photo.jpg", "clip.mp4"]) == ["Archive All"])
+        }
         #expect(titles(["song.mp3", "photo.jpg"]) == ["Archive All"]) // nothing else in common, but anything can be archived
     }
 
