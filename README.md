@@ -43,7 +43,7 @@ Everything runs locally. Conversions use frameworks built into macOS (ImageIO, P
 - **PDFs:** export pages as PNG or JPEG, split into one PDF per page, rotate, compress, or extract text (with OCR for scanned pages). Combine several images and PDFs into one PDF.
 - **Audio:** convert between M4A, WAV, AIFF and FLAC. MP3 and Trim Silence need ffmpeg.
 - **Video:** convert to MP4, MOV or audio only. WebM and GIF need ffmpeg. You can also save a poster frame or a 12-frame contact sheet.
-- **Text:** convert between TXT, Markdown, RTF and HTML, or make a paginated PDF. Markdown is rendered with headings, lists, quotes, code and links.
+- **Text:** convert between TXT, Markdown, RTF and HTML, or make a paginated PDF. Markdown is rendered the way it reads on GitHub: headings, nested and task lists, quotes, code blocks, tables, dividers and local images.
 - **Apps:** show package contents, copy the bundle ID, extract the icon, or check the code signature.
 - **Archives:** pack any file, folder or selection into ZIP, 7Z, DMG, TAR (in many compressions), CPIO, XAR or ISO. RAR, TAR.ZST and TAR.LZ4 are also offered once their tools are installed. Extract nearly anything, the same way The Unarchiver does.
 - **Batch jobs:** select many files and the wheel shows the actions they all share. Up to four items are processed at once. Progress is shown, the job can be cancelled, and partial success is reported.
@@ -99,7 +99,7 @@ Builds are published on this repository's [Releases](https://github.com/ReVax-20
 2. Optionally, check the download:
 
    ```bash
-   cd ~/Downloads && shasum -a 256 -c RadialConvert-0.2.0.dmg.sha256
+   cd ~/Downloads && shasum -a 256 -c RadialConvert-0.3.0.dmg.sha256
    ```
 
 3. Open the DMG and drag **RadialConvert** onto the **Applications** shortcut.
@@ -259,7 +259,9 @@ The wheel adapts to what you click. Actions that need a missing tool or an unsup
 
 ### Text (TXT, MD, RTF, HTML)
 
-Convert to any of **TXT, RTF, HTML or PDF**, except the file's own format. Markdown is rendered with headings, lists, block quotes, code, emphasis and links. PDFs are paginated on Letter or A4 paper.
+Convert to any of **TXT, RTF, HTML or PDF**, except the file's own format. Markdown (CommonMark with GitHub tables, task lists and strikethrough) is rendered with sized headings (levels 1 and 2 underlined), nested ordered, bulleted and task lists, block quotes with a side bar, boxed code blocks, tables with a shaded header row, borders, column alignment and columns sized to their content, horizontal rules as dividers, emphasis, inline code and links. Images next to the Markdown file are embedded, scaled to fit; images on the web are not downloaded, so their description is shown instead.
+
+PDFs are paginated on Letter or A4 paper with 1-inch margins and numbered pages. Pages break between lines, never through a table row or an image, and a heading never sits alone at the foot of a page. Links stay clickable. TXT output of Markdown keeps list markers and puts a table's cells on one line, separated by tabs.
 
 ### Apps (`.app` bundles, one at a time)
 

@@ -224,13 +224,23 @@ enum PDFBuilder {
 
     // MARK: Text
 
+    /// Margin around text pages, and the text column inside it.
+    static let textMargin: CGFloat = 72
+    static var textContentSize: CGSize {
+        CGSize(width: paperSize.width - textMargin * 2, height: paperSize.height - textMargin * 2)
+    }
+
     /// Paginates styled text onto paper with 1-inch margins using TextKit, so fonts, colors, lists,
-    /// tables and links from RTF, HTML or rendered Markdown carry over. Returns the page count.
+    /// quotes, code blocks, tables, images and links from RTF, HTML or rendered Markdown carry over.
+    /// The text is laid out once as one tall column and then cut into pages between lines (TextKit's
+    /// own multi-page layout can stall on quotes and code blocks that cross a page). Lines, table rows
+    /// and images are never split, a heading is never left alone at the foot of a page, links stay
+    /// clickable, and pages are numbered. Returns the page count.
     @discardableResult
     static func textPDF(_ text: NSAttributedString, to output: URL) throws -> Int {
         let paper = paperSize
-        let margin: CGFloat = 72
-        let contentSize = CGSize(width: paper.width - margin * 2, height: paper.height - margin * 2)
+        let margin = textMargin
+        let column = textContentSize
         let storage = NSTextStorage(attributedString: text)
         // Plain text has no font of its own; give it a readable one instead of TextKit's 12 pt Helvetica default.
         storage.enumerateAttribute(.font, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
@@ -238,33 +248,113 @@ enum PDFBuilder {
         }
         let layout = NSLayoutManager()
         storage.addLayoutManager(layout)
-        var containers: [NSTextContainer] = []
-        repeat {
-            let container = NSTextContainer(size: contentSize)
-            container.lineFragmentPadding = 0
-            layout.addTextContainer(container)
-            containers.append(container)
-            let range = layout.glyphRange(for: container)
-            if range.length == 0 || NSMaxRange(range) >= layout.numberOfGlyphs { break }
-        } while containers.count < 10_000
+        let container = NSTextContainer(size: CGSize(width: column.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+
+        let pages = pageSpans(layout: layout, container: container, storage: storage, pageHeight: column.height)
+        var links: [(url: URL, rect: CGRect)] = []
+        storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:)) else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { rect, _ in
+                links.append((url, rect))
+            }
+        }
 
         var mediaBox = CGRect(origin: .zero, size: paper)
         guard let context = CGContext(output as CFURL, mediaBox: &mediaBox, nil) else { throw ConversionError.failed("Could not create PDF") }
-        for container in containers {
+        for (index, page) in pages.enumerated() {
             context.beginPDFPage(nil)
-            // TextKit lays out top-down; flip so page coordinates match.
+            // Link areas are given in PDF page space, which runs bottom-up.
+            for link in links where link.rect.midY >= page.top && link.rect.midY < page.bottom {
+                context.setURL(link.url as CFURL, for: CGRect(x: margin + link.rect.minX, y: paper.height - margin - (link.rect.maxY - page.top),
+                                                             width: link.rect.width, height: link.rect.height))
+            }
+            // TextKit draws top-down; flip so page coordinates match.
+            context.saveGState()
             context.translateBy(x: 0, y: paper.height)
             context.scaleBy(x: 1, y: -1)
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-            let glyphs = layout.glyphRange(for: container)
-            let origin = CGPoint(x: margin, y: margin)
+            context.saveGState()
+            context.clip(to: CGRect(x: 0, y: margin, width: paper.width, height: page.bottom - page.top))
+            let glyphs = layout.glyphRange(forBoundingRect: CGRect(x: 0, y: page.top, width: column.width, height: page.bottom - page.top), in: container)
+            let origin = CGPoint(x: margin, y: margin - page.top)
             layout.drawBackground(forGlyphRange: glyphs, at: origin)
             layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
+            context.restoreGState()
+            if pages.count > 1 {
+                let number = NSAttributedString(string: "\(index + 1) / \(pages.count)", attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular),
+                    .foregroundColor: NSColor(srgbRed: 0.45, green: 0.47, blue: 0.5, alpha: 1)])
+                let size = number.size()
+                number.draw(at: CGPoint(x: (paper.width - size.width) / 2, y: paper.height - margin / 2 - size.height / 2))
+            }
             NSGraphicsContext.restoreGraphicsState()
+            context.restoreGState()
             context.endPDFPage()
         }
         context.closePDF()
-        return containers.count
+        return pages.count
+    }
+
+    /// Cuts laid-out text into pages: the top and bottom of each page's slice of the column. A page
+    /// ends at the last line top that fits, never inside a table row; if a heading (keep-with-next)
+    /// would end the page, it moves to the next one. Spacing above the first paragraph of a page is
+    /// dropped so every page starts at its top margin. Only something taller than a page is cut.
+    static func pageSpans(layout: NSLayoutManager, container: NSTextContainer, storage: NSTextStorage,
+                          pageHeight: CGFloat) -> [(top: CGFloat, bottom: CGFloat)] {
+        let end = layout.usedRect(for: container).maxY
+        guard layout.numberOfGlyphs > 0, end > 0 else { return [(0, 0)] }
+        var lines: [(rect: CGRect, glyphs: NSRange)] = []
+        layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { rect, _, _, glyphs, _ in
+            lines.append((rect, glyphs))
+        }
+        // Table rows, which must stay whole.
+        var rows: [String: CGRect] = [:]
+        storage.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let bounds = layout.boundsRect(for: cell, glyphRange: glyphs)
+            let key = "\(ObjectIdentifier(cell.table).hashValue)-\(cell.startingRow)"
+            rows[key] = rows[key].map { $0.union(bounds) } ?? bounds
+        }
+        let unbreakable = rows.values.map { ($0.minY, $0.maxY) }
+        func inside(_ y: CGFloat) -> Bool { unbreakable.contains { y > $0.0 + 0.5 && y < $0.1 - 0.5 } }
+        let breaks = Array(Set(lines.map(\.rect.minY) + rows.values.map(\.minY))).filter { !inside($0) }.sorted()
+        let text = storage.string as NSString
+
+        func paragraphStart(ofGlyph glyph: Int) -> Int {
+            text.paragraphRange(for: NSRange(location: layout.characterIndexForGlyph(at: glyph), length: 0)).location
+        }
+
+        var pages: [(top: CGFloat, bottom: CGFloat)] = []
+        var top: CGFloat = 0
+        while top < end - 0.5, pages.count < 10_000 {
+            if end - top <= pageHeight { pages.append((top, end)); break }
+            let limit = top + pageHeight
+            var bottom = breaks.last { $0 > top + 0.5 && $0 <= limit } ?? limit
+            // Keep a heading with what follows it: end the page above the heading instead.
+            if let last = lines.last(where: { $0.rect.maxY <= bottom + 0.5 && $0.rect.minY >= top - 0.5 }),
+               storage.attribute(.keepWithNext, at: layout.characterIndexForGlyph(at: last.glyphs.location), effectiveRange: nil) != nil {
+                let headingTop = layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: paragraphStart(ofGlyph: last.glyphs.location)),
+                                                         effectiveRange: nil).minY
+                if headingTop > top + 0.5 { bottom = headingTop }
+            }
+            pages.append((top, bottom))
+            top = bottom
+            // Drop the spacing above a page's first paragraph (outside quotes, code and tables).
+            if let first = lines.first(where: { $0.rect.minY >= top - 0.5 }) {
+                let character = layout.characterIndexForGlyph(at: first.glyphs.location)
+                if paragraphStart(ofGlyph: first.glyphs.location) == character,
+                   let style = storage.attribute(.paragraphStyle, at: character, effectiveRange: nil) as? NSParagraphStyle,
+                   style.textBlocks.isEmpty {
+                    top = max(top, first.rect.minY) + min(style.paragraphSpacingBefore, first.rect.height / 2)
+                }
+            }
+        }
+        return pages
     }
 }

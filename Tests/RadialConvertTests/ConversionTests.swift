@@ -400,7 +400,7 @@ func freshPreferences() -> UserDefaults { UserDefaults(suiteName: "RadialConvert
 
     @Test func keepsBlockStructure() throws {
         let rendered = try MarkdownRenderer.render(sample)
-        #expect(rendered.string == "Title\nHello bold, italic and a link.\n• one\n• two\n1. first\n2. second\nlet x = 1\n")
+        #expect(MarkdownRenderer.plainText(of: rendered) == "Title\nHello bold, italic and a link.\n• one\n• two\n1. first\n2. second\nlet x = 1\n")
     }
 
     @Test func stylesHeadingsEmphasisLinksAndCode() throws {
@@ -420,9 +420,196 @@ func freshPreferences() -> UserDefaults { UserDefaults(suiteName: "RadialConvert
         let md = sandbox.url("notes.md")
         try Data(sample.utf8).write(to: md)
         let html = try String(contentsOf: try #require(try await ConversionRouter.perform(.convert("html"), on: md).outputs.first), encoding: .utf8)
-        #expect(html.contains("• one") && html.contains("https://example.com") && !html.contains("**"))
+        #expect(html.contains("•") && html.contains("one") && html.contains("https://example.com") && !html.contains("**"))
         let txt = try String(contentsOf: try #require(try await ConversionRouter.perform(.convert("txt"), on: md).outputs.first), encoding: .utf8)
-        #expect(txt.hasPrefix("Title\nHello bold") && !txt.contains("#"))
+        #expect(txt.hasPrefix("Title\nHello bold") && txt.contains("\n• one\n") && !txt.contains("#"))
+    }
+}
+
+/// Block-level Markdown: headings, lists, quotes, code, dividers, tables, images and line breaks.
+@Suite struct MarkdownBlockTests {
+    private func style(_ rendered: NSAttributedString, at word: String) -> NSParagraphStyle? {
+        let location = (rendered.string as NSString).range(of: word).location
+        return rendered.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle
+    }
+
+    private func font(_ rendered: NSAttributedString, at word: String) -> NSFont? {
+        rendered.attribute(.font, at: (rendered.string as NSString).range(of: word).location, effectiveRange: nil) as? NSFont
+    }
+
+    @Test func headingsShrinkByLevelAndKeepWithTheirText() throws {
+        let rendered = try MarkdownRenderer.render("Setext One\n===\n\nSetext Two\n---\n\n# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6\n\nBody text")
+        let sizes = ["H1", "H2", "H3", "H4", "H5", "H6"].map { font(rendered, at: $0)?.pointSize ?? 0 }
+        #expect(sizes == sizes.sorted(by: >) && Set(sizes).count == 6)
+        #expect(font(rendered, at: "Setext One")?.pointSize == sizes[0] && font(rendered, at: "Setext Two")?.pointSize == sizes[1])
+        #expect(sizes[5] < font(rendered, at: "Body")!.pointSize * 1.0 + 0.01)
+        let text = rendered.string as NSString
+        #expect(rendered.attribute(.keepWithNext, at: text.range(of: "H3").location, effectiveRange: nil) != nil)
+        #expect(rendered.attribute(.keepWithNext, at: text.range(of: "Body").location, effectiveRange: nil) == nil)
+        // Levels 1 and 2 are underlined with a rule.
+        let underline = try #require(style(rendered, at: "H2")?.textBlocks.last)
+        #expect(underline.width(for: .border, edge: .maxY) > 0)
+        #expect(style(rendered, at: "H3")?.textBlocks.isEmpty == true)
+    }
+
+    @Test func nestedOrderedAndTaskLists() throws {
+        let markdown = """
+        1. first
+        2. second
+           - inner
+             - deepest
+        3. third
+
+        - [ ] open task
+        - [x] done task
+
+        - item
+
+          second paragraph
+        """
+        let rendered = try MarkdownRenderer.render(markdown)
+        let plain = MarkdownRenderer.plainText(of: rendered)
+        #expect(plain.contains("1. first\n2. second\n    • inner\n        ◦ deepest\n3. third\n"))
+        #expect(plain.contains("☐ open task\n☑ done task\n") && !plain.contains("[ ]") && !plain.contains("[x]"))
+        // Deeper levels indent further; the marker hangs in the indent.
+        let outer = try #require(style(rendered, at: "first")), inner = try #require(style(rendered, at: "inner"))
+        #expect(inner.headIndent > outer.headIndent && outer.firstLineHeadIndent < outer.headIndent)
+        // A later paragraph of an item has no marker of its own but lines up with the item's text.
+        let item = try #require(style(rendered, at: "item")), continuation = try #require(style(rendered, at: "second paragraph"))
+        #expect(plain.contains("\nsecond paragraph") && continuation.firstLineHeadIndent == item.headIndent)
+    }
+
+    @Test func quotesAndCodeBlocksAreBoxes() throws {
+        let rendered = try MarkdownRenderer.render("> outer quote\n>\n> > inner quote\n\n```swift\nlet a = 1\nlet b = 2\n```\n\n    indented code")
+        let outer = try #require(style(rendered, at: "outer")?.textBlocks)
+        let inner = try #require(style(rendered, at: "inner")?.textBlocks)
+        #expect(outer.count == 1 && inner.count == 2 && inner.first === outer.first)
+        #expect(outer[0].width(for: .border, edge: .minX) > 0)
+        // Every line of a code block shares one box, drawn with a background and full width.
+        let first = try #require(style(rendered, at: "let a")?.textBlocks.last)
+        let second = try #require(style(rendered, at: "let b")?.textBlocks.last)
+        #expect(first === second && first.backgroundColor != nil && first.contentWidthValueType == .percentageValueType)
+        #expect(font(rendered, at: "let a")?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+        #expect(style(rendered, at: "indented code")?.textBlocks.last?.backgroundColor != nil)
+        #expect(MarkdownRenderer.plainText(of: rendered).contains("let a = 1\nlet b = 2\n"))
+    }
+
+    @Test func thematicBreakIsARule() throws {
+        let rendered = try MarkdownRenderer.render("above\n\n---\n\nbelow")
+        let rule = try #require(style(rendered, at: "⸻")?.textBlocks.last)
+        #expect(rule.width(for: .border, edge: .maxY) > 0 && rule.width(for: .border, edge: .minY) == 0)
+        #expect(MarkdownRenderer.plainText(of: rendered) == "above\n⸻\nbelow\n")
+    }
+
+    @Test func tablesKeepHeaderAlignmentAndEmptyCells() throws {
+        let markdown = """
+        | Left | Center | Right |
+        |:-----|:------:|------:|
+        | a    |        | 1     |
+        | b    | middle | 22    |
+        """
+        let rendered = try MarkdownRenderer.render(markdown)
+        var cells: [NSTextTableBlock] = []
+        rendered.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: rendered.length)) { value, _, _ in
+            if let cell = (value as? NSParagraphStyle)?.textBlocks.last as? NSTextTableBlock, !cells.contains(where: { $0 === cell }) { cells.append(cell) }
+        }
+        #expect(cells.count == 9 && cells.allSatisfy { $0.table === cells[0].table } && cells[0].table.numberOfColumns == 3)
+        #expect(cells.map(\.startingRow) == [0, 0, 0, 1, 1, 1, 2, 2, 2] && cells.map(\.startingColumn) == [0, 1, 2, 0, 1, 2, 0, 1, 2])
+        #expect(font(rendered, at: "Left")?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        #expect(font(rendered, at: "middle")?.fontDescriptor.symbolicTraits.contains(.bold) == false)
+        #expect(style(rendered, at: "middle")?.alignment == .center && style(rendered, at: "22")?.alignment == .right)
+        #expect(style(rendered, at: "Left")?.alignment == .natural)
+        #expect(cells[0].backgroundColor != nil && cells.allSatisfy { $0.width(for: .border, edge: .minY) > 0 })
+        #expect(MarkdownRenderer.plainText(of: rendered) == "Left\tCenter\tRight\na\t\t1\nb\tmiddle\t22\n")
+    }
+
+    @Test func tableColumnsFitTheirContent() {
+        // Everything fits: natural widths.
+        #expect(MarkdownRenderer.columnWidths(natural: [50, 100], minimum: [20, 40], available: 400) == [50, 100])
+        // Too wide: each keeps its longest word and the rest is shared by how much more it wants.
+        let shared = MarkdownRenderer.columnWidths(natural: [60, 400], minimum: [60, 50], available: 300)
+        #expect(shared[0] == 60 && abs(shared.reduce(0, +) - 300) < 0.01)
+        // Even the longest words don't fit: scaled down to the space there is.
+        let squeezed = MarkdownRenderer.columnWidths(natural: [300, 300], minimum: [200, 200], available: 100)
+        #expect(squeezed == [50, 50])
+    }
+
+    @Test func localImagesEmbedAndRemoteOnesShowTheirDescription() throws {
+        let sandbox = try Sandbox()
+        writeImage(sandbox.url("wide.png"), type: .png, size: CGSize(width: 2000, height: 500))
+        let rendered = try MarkdownRenderer.render("![Wide](wide.png)\n\n![Remote logo](https://example.com/logo.png)", baseURL: sandbox.folder)
+        let attachments = NSMutableArray()
+        rendered.enumerateAttribute(.attachment, in: NSRange(location: 0, length: rendered.length)) { value, _, _ in if let value { attachments.add(value) } }
+        let image = try #require(attachments.firstObject as? NSTextAttachment)
+        #expect(attachments.count == 1 && image.bounds.width <= PDFBuilder.textContentSize.width && image.bounds.width > 100)
+        #expect(abs(image.bounds.width / image.bounds.height - 4) < 0.01)
+        #expect(rendered.string.contains("Remote logo") && font(rendered, at: "Remote logo")?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+        #expect(!MarkdownRenderer.plainText(of: rendered).contains("\u{FFFC}"))
+    }
+
+    @Test func hardBreaksStayInTheParagraph() throws {
+        let rendered = try MarkdownRenderer.render("first line  \nsecond line\nsoft continued")
+        #expect(rendered.string == "first line\u{2028}second line soft continued\n")
+        #expect(MarkdownRenderer.plainText(of: rendered) == "first line\nsecond line soft continued\n")
+    }
+}
+
+/// Markdown laid out on PDF pages.
+@Suite struct MarkdownPDFTests {
+    private func pdf(_ markdown: String) async throws -> PDFDocument {
+        let sandbox = try Sandbox()
+        let md = sandbox.url("doc.md")
+        try Data(markdown.utf8).write(to: md)
+        let url = try #require(try await ConversionRouter.perform(.convert("pdf"), on: md).outputs.first)
+        return try #require(PDFDocument(url: url))
+    }
+
+    private func pageTexts(_ document: PDFDocument) -> [String] {
+        (0..<document.pageCount).map { document.page(at: $0)?.string ?? "" }
+    }
+
+    /// TextKit's own multi-page layout never finished on boxes crossing a page; these must complete.
+    @Test func codeBlocksAndQuotesCrossPages() async throws {
+        let filler = (1...30).map { "Paragraph \($0)." }.joined(separator: "\n\n")
+        let code = "```\n" + (1...150).map { "line \($0)" }.joined(separator: "\n") + "\n```"
+        let quote = (1...60).map { "> quoted \($0)\n>" }.joined(separator: "\n")
+        let document = try await pdf(filler + "\n\n" + code + "\n\n" + quote + "\n\nThe end.")
+        let pages = pageTexts(document)
+        #expect(document.pageCount >= 4)
+        #expect(pages.first?.contains("Paragraph 1.") == true && pages.last?.contains("The end.") == true)
+        // Each code line appears exactly once: nothing lost or repeated between pages.
+        for number in [1, 75, 150] {
+            #expect(pages.filter { $0.contains("line \(number)\n") || $0.hasSuffix("line \(number)") }.count == 1)
+        }
+    }
+
+    @Test func tableRowsAreNeverSplitAndPagesAreNumbered() async throws {
+        let rows = (1...80).map { "| Row \($0) | Value \($0) |" }.joined(separator: "\n")
+        let document = try await pdf("| Name | Value |\n|---|---|\n" + rows)
+        let pages = pageTexts(document)
+        #expect(document.pageCount > 1)
+        for row in 1...80 {
+            #expect(pages.filter { $0.contains("Row \(row)\n") || $0.contains("Row \(row) ") || $0.contains("Row \(row)\t") }.count >= 1)
+            #expect(pages.contains { $0.contains("Row \(row)") && $0.contains("Value \(row)") })
+        }
+        for (index, text) in pages.enumerated() { #expect(text.contains("\(index + 1) / \(pages.count)")) }
+    }
+
+    @Test func headingsAreNotLeftAtTheFootOfAPage() async throws {
+        let sections = (1...40).map { "## Section \($0)\n\n" + (1...($0 % 4 + 1)).map { "Body \($0) of a section." }.joined(separator: "\n\n") }
+        let document = try await pdf(sections.joined(separator: "\n\n"))
+        #expect(document.pageCount > 2)
+        for index in 0..<document.pageCount - 1 {
+            let lines = (document.page(at: index)?.string ?? "").split(separator: "\n").map(String.init)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.contains(" / ") }
+            #expect(lines.last?.hasPrefix("Section") == false, "page \(index + 1) ends with \(lines.last ?? "")")
+        }
+    }
+
+    @Test func linksAreClickable() async throws {
+        let document = try await pdf("Read [the docs](https://example.com/docs) today.")
+        let urls = document.page(at: 0)?.annotations.compactMap { $0.url?.absoluteString } ?? []
+        #expect(urls.contains("https://example.com/docs"))
     }
 }
 
@@ -913,7 +1100,7 @@ private func redMarker(in image: CGImage) -> (center: CGPoint, landscape: Bool)?
         let mdPDFURL = try #require(try await ConversionRouter.perform(.convert("pdf"), on: md).outputs.first)
         let mdPDF = try #require(PDFDocument(url: mdPDFURL))
         let text = try #require(mdPDF.string)
-        #expect(text.contains("Title") && text.contains("• one") && !text.contains("**") && !text.contains("#"))
+        #expect(text.contains("Title") && text.contains("•") && text.contains("one") && !text.contains("**") && !text.contains("#"))
     }
 
     /// A photo-like image (soft overlapping shapes) of the given type.

@@ -547,13 +547,15 @@ struct ConversionRouter {
             guard let text = String(data: sourceData, encoding: .utf8) else {
                 throw ConversionError.failed("This text file isn't valid UTF-8.")
             }
-            // Markdown is rendered (headings, lists, emphasis, links); TXT output then drops the markup symbols.
-            attributed = sourceExtension == "md" ? try MarkdownRenderer.render(text) : NSAttributedString(string: text)
+            // Markdown is rendered (headings, lists, quotes, code, tables, images); TXT output then drops the markup symbols.
+            attributed = sourceExtension == "md"
+                ? try MarkdownRenderer.render(text, baseURL: source.deletingLastPathComponent())
+                : NSAttributedString(string: text)
         }
 
         let data: Data
         switch format {
-        case "txt", "md": data = Data(attributed.string.utf8)
+        case "txt", "md": data = Data((sourceExtension == "md" ? MarkdownRenderer.plainText(of: attributed) : attributed.string).utf8)
         case "rtf":
             data = try attributed.data(from: NSRange(location: 0, length: attributed.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
         case "html":
