@@ -25,6 +25,8 @@ final class AppModel: ObservableObject {
     @Published var removesLocation = UserDefaults.standard.bool(forKey: "removeLocationWhenConverting") {
         didSet { UserDefaults.standard.set(removesLocation, forKey: "removeLocationWhenConverting") }
     }
+    /// Finished jobs that wrote files, newest first, for the menu's Recent list. Kept for this session only.
+    @Published private(set) var recent: [RecentJob] = []
     /// Names of the HelperTool programs found on this Mac; refreshed whenever the menu opens.
     @Published var installedTools = Set(HelperTool.all.filter(\.isInstalled).map(\.name))
     let panelController = RadialPanelController()
@@ -185,6 +187,7 @@ final class AppModel: ObservableObject {
     /// Results land here even after the wheel closes. Long jobs finished in the background get a notification.
     private func handle(_ result: ConversionResult, isError: Bool) {
         lastMessage = result.message
+        if !isError { recent = RecentJob.adding(RecentJob(result: result), to: recent) }
         guard !panelController.isVisible, Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         Task {
@@ -195,6 +198,18 @@ final class AppModel: ObservableObject {
             content.userInfo = ["outputs": result.outputs.map(\.path)]
             try? await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
+    }
+
+    func undo(_ job: RecentJob) {
+        let (message, _) = OutputTrash.moveToTrash(job.outputs)
+        lastMessage = message
+        recent.removeAll { $0.id == job.id }
+    }
+
+    func reveal(_ job: RecentJob) {
+        let existing = job.outputs.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if existing.isEmpty { lastMessage = "Those files are no longer there" }
+        else { NSWorkspace.shared.activateFileViewerSelecting(existing) }
     }
 
     func setOpensAtLogin(_ enabled: Bool) {
@@ -217,6 +232,33 @@ final class AppModel: ObservableObject {
     }
 }
 
+/// A finished job in the menu's Recent list.
+struct RecentJob: Identifiable, Equatable {
+    static let limit = 5
+    let id = UUID()
+    let outputs: [URL]
+    let message: String
+    let date = Date()
+
+    init(result: ConversionResult) {
+        outputs = result.outputs
+        message = result.message
+    }
+
+    /// "IMG_2041.jpg", or "IMG_2041.jpg + 11 more" for a batch.
+    var title: String {
+        guard let first = outputs.first?.lastPathComponent else { return message }
+        return outputs.count == 1 ? first : "\(first) + \(outputs.count - 1) more"
+    }
+
+    /// Puts `job` first and keeps at most `limit`. Jobs that wrote nothing (copy bundle ID, a
+    /// signature check) have nothing to reveal or undo, so they aren't listed.
+    static func adding(_ job: RecentJob, to list: [RecentJob]) -> [RecentJob] {
+        guard !job.outputs.isEmpty else { return list }
+        return Array(([job] + list).prefix(limit))
+    }
+}
+
 struct MenuBarView: View {
     @EnvironmentObject private var model: AppModel
     var body: some View {
@@ -232,6 +274,13 @@ struct MenuBarView: View {
             Label(model.isListening ? "Listening for  \(model.shortcut.symbols) click" : model.shortcutStatus, systemImage: model.isListening ? "dot.radiowaves.left.and.right" : "hand.raised")
                 .font(.system(size: 12, weight: .medium))
             Text(model.lastMessage).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            DropZone { model.presentWheel(for: $0) }
+            if !model.recent.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Recent").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(model.recent) { RecentRow(job: $0) }
+                }
+            }
             Toggle("Remove Location When Converting", isOn: $model.removesLocation)
                 .toggleStyle(.switch).controlSize(.small).font(.system(size: 12))
                 .help("Converted, resized and compressed photos leave out where they were taken")
@@ -298,5 +347,49 @@ struct MenuBarView: View {
         }
         .padding(16).frame(width: 300)
         .onAppear { model.refreshShortcut(); model.refreshHelperTools() }
+    }
+}
+
+/// Files dropped here open the wheel for them, like a drop on the menu bar icon.
+private struct DropZone: View {
+    let onDrop: ([URL]) -> Void
+    @State private var targeted = false
+
+    var body: some View {
+        Label("Drop files to convert", systemImage: "tray.and.arrow.down")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(targeted ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.accentColor.opacity(targeted ? 0.16 : 0.05)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(targeted ? 0.9 : 0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .dropDestination(for: URL.self) { urls, _ in
+                let files = urls.filter(\.isFileURL)
+                guard !files.isEmpty else { return false }
+                onDrop(files)
+                return true
+            } isTargeted: { targeted = $0 }
+            .accessibilityLabel("Drop files here to open the convert wheel")
+    }
+}
+
+/// One finished job: its output name, when it finished, and Reveal and Undo.
+private struct RecentRow: View {
+    @EnvironmentObject private var model: AppModel
+    let job: RecentJob
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(job.title).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                Text(job.date, format: .relative(presentation: .named)).font(.caption2).foregroundStyle(.secondary)
+            }
+            .help(job.message)
+            Spacer(minLength: 4)
+            Button { model.reveal(job) } label: { Image(systemName: "magnifyingglass") }
+                .buttonStyle(.borderless).help("Reveal in Finder").accessibilityLabel("Reveal \(job.title) in Finder")
+            Button { model.undo(job) } label: { Image(systemName: "arrow.uturn.backward") }
+                .buttonStyle(.borderless).help("Undo: move these files to the Trash").accessibilityLabel("Undo \(job.title)")
+        }
     }
 }

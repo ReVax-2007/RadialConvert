@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import ImageIO
 import PDFKit
+import Quartz
 import UniformTypeIdentifiers
 import Vision
 import CoreImage
@@ -257,10 +258,16 @@ struct ConversionRouter {
             guard document.write(to: out) else { throw ConversionError.failed("Could not write the rotated PDF") }
             return .saved(out, source: source)
         case .compressPDF:
-            // PDFKit recompresses images as JPEG at screen resolution: no external tools needed.
+            // The system's "Reduce File Size" Quartz filter (the one Preview uses) scales images to 144 dpi and
+            // recompresses opaque ones as JPEG. PDFKit's own JPEG and screen options are ignored on recent macOS,
+            // so they're only a fallback for a system without the filter.
             guard let document = PDFDocument(url: source) else { throw ConversionError.failed("Unable to open PDF") }
             let out = OutputNamer.uniqueURL(for: source, extension: "pdf")
-            guard document.write(to: out, withOptions: [.saveImagesAsJPEGOption: true, .optimizeImagesForScreenOption: true]) else {
+            var options: [PDFDocumentWriteOption: Any] = [.saveImagesAsJPEGOption: true, .optimizeImagesForScreenOption: true]
+            if let filter = QuartzFilter(url: URL(fileURLWithPath: "/System/Library/Filters/Reduce File Size.qfilter")) {
+                options[PDFDocumentWriteOption(rawValue: "QuartzFilter")] = filter
+            }
+            guard document.write(to: out, withOptions: options) else {
                 try? FileManager.default.removeItem(at: out)
                 throw ConversionError.failed("Could not write the compressed PDF")
             }
@@ -712,6 +719,9 @@ extension ConversionRouter {
 
 extension ConversionRouter {
     /// App inspection actions act on one bundle; everything else writes files and can run per item.
+    /// How many items of a batch run at once.
+    static var batchWidth: Int { max(1, min(ProcessInfo.processInfo.activeProcessorCount, 4)) }
+
     static func isBatchable(_ kind: WheelAction.Kind) -> Bool {
         switch kind {
         case .chooseFile, .showContents, .copyBundleID, .signature, .combinePDF, .archive, .group: false
@@ -748,7 +758,7 @@ extension ConversionRouter {
         var outputs: [URL] = []
         var failures: [(name: String, reason: String)] = []
         var finished = 0
-        let width = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 4))
+        let width = batchWidth
         try await withThrowingTaskGroup(of: (URL, Result<ConversionResult, Error>).self) { group in
             var pending = items.makeIterator()
             func attempt(_ url: URL) -> @Sendable () async -> (URL, Result<ConversionResult, Error>) {

@@ -221,11 +221,8 @@ struct RadialGlassWheel: View {
 
     /// Moves the files the last action created to the Trash, where they can still be put back.
     private func undoLastResult() {
-        var moved = 0
-        for url in undoURLs where (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil { moved += 1 }
-        let failed = undoURLs.count - moved
-        show(failed == 0 ? "Moved \(moved) item\(moved == 1 ? "" : "s") to the Trash" : "Moved \(moved) to the Trash · \(failed) couldn't be moved",
-             style: failed == 0 ? .success : .warning)
+        let (message, failed) = OutputTrash.moveToTrash(undoURLs)
+        show(message, style: failed == 0 ? .success : .warning)
     }
 
     private func closeGroup() {
@@ -284,13 +281,19 @@ struct RadialGlassWheel: View {
         guard !activeURLs.isEmpty, !isBusy else { return }
         let urls = activeURLs
         let batchCount = ConversionRouter.isBatchable(action.kind) ? urls.count : 1
-        show(batchCount > 1 ? "Working on \(batchCount) files…" : "Working…", style: .working)
+        let batchText = { (done: Int) in "\(action.title): \(done) of \(batchCount) done · \(min(ConversionRouter.batchWidth, batchCount)) at a time" }
+        show(batchCount > 1 ? batchText(0) : "Working…", style: .working)
         progress = nil
         // Runs off the main actor; keeps going if the wheel closes, and the app model then posts a notification.
         job = Task {
             do {
                 let result = try await ConversionRouter.performBatch(action.kind, on: urls) { fraction in
-                    Task { @MainActor in if job != nil { progress = fraction } }
+                    Task { @MainActor in
+                        guard job != nil else { return }
+                        progress = fraction
+                        // A batch reports one step per finished file.
+                        if batchCount > 1 { show(batchText(Int((fraction * Double(batchCount)).rounded())), style: .working) }
+                    }
                 }
                 job = nil; progress = nil
                 show(result.message, style: result.failures > 0 ? .warning : .success, reveal: result.outputs, undo: result.outputs)
